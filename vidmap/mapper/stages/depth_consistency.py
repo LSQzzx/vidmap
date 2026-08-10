@@ -35,7 +35,6 @@ def classify_depth_consistency(
     depth_ratio_threshold=1.3,
 ) -> dict[int, DepthConsistencyResult]:
     results = {}
-    camera_matrices = {camera_id: camera.calibration_matrix() for camera_id, camera in cameras.items()}
     image_data = {
         image_id: {
             "camera_id": image.camera_id,
@@ -68,8 +67,8 @@ def classify_depth_consistency(
         image_id2 = pair["id2"]
         data1 = image_data[image_id1]
         data2 = image_data[image_id2]
-        calibration1 = camera_matrices[data1["camera_id"]]
-        calibration2 = camera_matrices[data2["camera_id"]]
+        camera1 = cameras[data1["camera_id"]]
+        camera2 = cameras[data2["camera_id"]]
         keypoints1 = data1["features"]
         keypoints2 = data2["features"]
         rotation = pair["rotation"]
@@ -92,14 +91,12 @@ def classify_depth_consistency(
             matched_valid2 = data2["depth_prior_validity"][match_idx2]
 
             valid_for_ratio = matched_valid1 & matched_valid2 & (matched_depths1 > 0) & (matched_depths2 > 0)
-            inverse_calibration2 = np.linalg.inv(calibration2)
-            homogeneous_keypoints2 = np.hstack(
-                [
-                    matched_keypoints2[valid_for_ratio],
+            rays2_unscaled = np.hstack(
+                (
+                    camera2.cam_from_img(matched_keypoints2[valid_for_ratio]),
                     np.ones((valid_for_ratio.sum(), 1)),
-                ]
+                )
             )
-            rays2_unscaled = (inverse_calibration2 @ homogeneous_keypoints2.T).T
             points2_unscaled = rays2_unscaled * matched_depths2[valid_for_ratio, None]
             rotated_depths2 = (rotation.T @ points2_unscaled.T).T[:, 2]
             valid_depths1 = matched_depths1[valid_for_ratio]
@@ -111,19 +108,21 @@ def classify_depth_consistency(
             else:
                 scale = 1.0
 
-            inverse_calibration1 = np.linalg.inv(calibration1)
-            homogeneous_keypoints1 = np.hstack([matched_keypoints1, np.ones((len(matched_keypoints1), 1))])
-            rays1 = (inverse_calibration1 @ homogeneous_keypoints1.T).T
+            rays1 = np.hstack(
+                (camera1.cam_from_img(matched_keypoints1), np.ones((len(matched_keypoints1), 1)))
+            )
             points_world1 = rays1 * matched_depths1[:, None]
 
-            homogeneous_keypoints2 = np.hstack([matched_keypoints2, np.ones((len(matched_keypoints2), 1))])
-            rays2 = (inverse_calibration2 @ homogeneous_keypoints2.T).T
+            rays2 = np.hstack(
+                (camera2.cam_from_img(matched_keypoints2), np.ones((len(matched_keypoints2), 1)))
+            )
             points_camera2 = rays2 * matched_depths2[:, None] * scale
             points_world2 = (rotation.T @ points_camera2.T).T + center2
 
             expected_depths1 = points_world2[:, 2]
             depth_ratio = expected_depths1 / (matched_depths1 + 1e-8)
             valid_both = matched_valid1 & matched_valid2 & (matched_depths1 > 0) & (expected_depths1 > 0)
+            valid_both &= np.isfinite(points_world1).all(axis=1) & np.isfinite(points_world2).all(axis=1)
             valid_both &= (np.abs(points_world1) < 100).all(axis=1) & (np.abs(points_world2) < 100).all(axis=1)
             is_inlier = (
                 valid_both & (depth_ratio < depth_ratio_threshold) & (depth_ratio > 1.0 / depth_ratio_threshold)

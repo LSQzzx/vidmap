@@ -2,7 +2,6 @@
 
 import logging
 import pprint
-from collections import defaultdict
 from pathlib import Path
 
 import h5py
@@ -158,53 +157,6 @@ def _pairs_from_score_matrix(scores, invalid, num_select, min_score, return_scor
     return pairs
 
 
-def _retrieve_pairs(path, reference_query_dict, num_matched, min_score, return_scores):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    with h5py.File(str(path), "r", libver="latest") as hfile:
-
-        def has_descriptor(name):
-            return name in hfile and "global_descriptor" in hfile[name]
-
-        references = [name for name in reference_query_dict if has_descriptor(name)]
-        queries = list(
-            dict.fromkeys(
-                query for candidates in reference_query_dict.values() for query in candidates if has_descriptor(query)
-            )
-        )
-        if not references or not queries:
-            return []
-        reference_descriptors = _load_descriptors(references, hfile).to(device)
-        query_descriptors = _load_descriptors(queries, hfile).to(device)
-    reference_indices = {name: index for index, name in enumerate(references)}
-    query_indices = {name: index for index, name in enumerate(queries)}
-    pairs = []
-    for reference, candidates in reference_query_dict.items():
-        if reference not in reference_indices:
-            continue
-        valid_queries = [query for query in candidates if query in query_indices]
-        if not valid_queries:
-            continue
-        reference_descriptor = reference_descriptors[reference_indices[reference] : reference_indices[reference] + 1]
-        candidate_descriptors = query_descriptors[[query_indices[query] for query in valid_queries]]
-        similarities = torch.einsum("id,jd->ij", reference_descriptor, candidate_descriptors)
-        self_mask = np.array([reference])[:, None] == np.array(valid_queries)[None]
-        pair_indices = _pairs_from_score_matrix(
-            similarities,
-            self_mask,
-            num_matched,
-            min_score,
-            return_scores,
-        )
-        for pair in pair_indices:
-            if return_scores:
-                _, query_index, score = pair
-                pairs.append((reference, valid_queries[query_index], score))
-            else:
-                _, query_index = pair
-                pairs.append((reference, valid_queries[query_index]))
-    return pairs
-
-
 def generate_retrieval_pairs(
     sequence,
     tcorr,
@@ -220,28 +172,39 @@ def generate_retrieval_pairs(
     if not retrieval_path.exists():
         raise ValueError("Retrieval features not found. Run compute_retrieval_features step first.")
 
-    sequential_pairs_set = {frozenset(pair) for pair in sequential_pairs}
-    tcorr_pairs_set = {frozenset(pair) for pair, matches in tcorr.items() if len(matches) > tcorr_min_matches}
-    untracked_pairs = defaultdict(list)
-    for id_a in range(len(sequence)):
-        for id_b in range(len(sequence)):
-            if id_a == id_b:
-                continue
-            pair = frozenset([sequence[id_a], sequence[id_b]])
-            if pair not in tcorr_pairs_set and pair not in sequential_pairs_set:
-                untracked_pairs[sequence[id_a]].append(sequence[id_b])
-
-    if not untracked_pairs:
+    with h5py.File(str(retrieval_path), "r", libver="latest") as hfile:
+        names = [name for name in sequence if name in hfile and "global_descriptor" in hfile[name]]
+        if not names:
+            return []
+        descriptors = _load_descriptors(names, hfile)
+    name_to_index = {name: index for index, name in enumerate(names)}
+    invalid = np.eye(len(names), dtype=bool)
+    tracked_pairs = {frozenset(pair) for pair in sequential_pairs}
+    tracked_pairs.update(frozenset(pair) for pair, matches in tcorr.items() if len(matches) > tcorr_min_matches)
+    for pair in tracked_pairs:
+        if len(pair) != 2:
+            continue
+        name0, name1 = pair
+        if name0 in name_to_index and name1 in name_to_index:
+            index0, index1 = name_to_index[name0], name_to_index[name1]
+            invalid[index0, index1] = invalid[index1, index0] = True
+    if invalid.all():
         logger.info("No untracked pairs found for retrieval")
         return []
 
-    retrieval_pairs = _retrieve_pairs(
-        retrieval_path,
-        untracked_pairs,
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    descriptors = descriptors.to(device)
+    pair_indices = _pairs_from_score_matrix(
+        descriptors @ descriptors.T,
+        invalid,
         nquery,
         retrieval_min_score,
-        lc_pair_nms,
+        return_scores=lc_pair_nms,
     )
+    if lc_pair_nms:
+        retrieval_pairs = [(names[index0], names[index1], score) for index0, index1, score in pair_indices]
+    else:
+        retrieval_pairs = [(names[index0], names[index1]) for index0, index1 in pair_indices]
     if lc_pair_nms:
         raw_count = len(retrieval_pairs)
         retrieval_pairs = endpoint_nms_retrieval_pairs(retrieval_pairs, sequence, radius=lc_pair_nms_radius)
@@ -284,14 +247,14 @@ def endpoint_nms_retrieval_pairs(scored_pairs, sequence, radius):
         key=lambda item: (-item[0], item[2][0], item[2][1]),
     )
     accepted = []
-    accepted_endpoints = []
+    blocked = np.zeros((len(sequence), len(sequence)), dtype=bool)
     for _score, endpoints, pair in candidates:
-        suppress = any(
-            abs(endpoints[0] - previous[0]) <= radius and abs(endpoints[1] - previous[1]) <= radius
-            for previous in accepted_endpoints
-        )
-        if suppress:
+        endpoint0, endpoint1 = endpoints
+        if blocked[endpoint0, endpoint1]:
             continue
         accepted.append(pair)
-        accepted_endpoints.append(endpoints)
+        blocked[
+            max(0, endpoint0 - radius) : endpoint0 + radius + 1,
+            max(0, endpoint1 - radius) : endpoint1 + radius + 1,
+        ] = True
     return natsorted(accepted)

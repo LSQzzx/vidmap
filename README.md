@@ -87,6 +87,26 @@ Both mapping commands write the final COLMAP model under `$OUTPUT_DIR/rec`.
 Resolved `frontend_config.yaml` and `mapping_config.yaml` are written directly
 under `$OUTPUT_DIR`.
 
+### Synchronized dual fisheye
+
+For a rigid back-to-back pair without cross-camera feature overlap, place the
+synchronized videos at `front.mp4` and `back.mp4` in one directory and run:
+
+```bash
+python -m vidmap.run_dual \
+  --input_data ./test_dualfish \
+  --output ./test_dualfish_output \
+  --fisheye-fov-deg 200
+```
+
+The reference stream selects adaptive keyframes and the other stream uses the
+same timestamps. Each stream is reconstructed independently, then their
+trajectories initialize one COLMAP rig whose constant six-degree-of-freedom
+extrinsic and per-lens fisheye intrinsics are refined by rig bundle adjustment.
+The final model is written to `$OUTPUT_DIR/rec`; independent models, the
+pre-adjustment rig, and diagnostics remain under `front/rec`, `back/rec`,
+`rec_init`, and `dual_fisheye.json`.
+
 ## Visualization
 
 Repeat the reconstruction with visualization artifacts enabled:

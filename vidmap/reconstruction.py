@@ -27,8 +27,11 @@ _FRAME_PATTERN = "%06d.jpg"
 _TIMESTAMP_FRAME_PATTERN = "timestamp-seconds.jpg"
 _TIMESTAMP_FILENAME_WIDTH = 20
 _VIDEO_MANIFEST_NAME = "video_frames.json"
-_VIDEO_MANIFEST_SCHEMA_VERSION = 1
-_VIDEO_DECODE_PROFILE = "ffmpeg-jpeg-q2-vsync0-best-effort-timestamps-v1"
+_VIDEO_MANIFEST_SCHEMA_VERSION = 2
+_VIDEO_DECODE_PROFILE = "ffmpeg-jpeg-q2-vsync0-packet-pts-v2"
+_COMPATIBLE_VIDEO_DECODE_PROFILES = frozenset(
+    {_VIDEO_DECODE_PROFILE, "ffmpeg-jpeg-q2-vsync0-best-effort-timestamps-v1"}
+)
 LOCAL_INPUT_MANIFEST_NAME = "local_input.json"
 _LOCAL_INPUT_SCHEMA_VERSION = 1
 
@@ -180,13 +183,20 @@ def _read_local_input_provenance(path: Path) -> Path:
     return image_dir
 
 
-def decode_video_frames(video_path: str | Path, workspace: str | Path) -> Path:
+def decode_video_frames(
+    video_path: str | Path,
+    workspace: str | Path,
+    *,
+    max_image_size: int | None = None,
+) -> Path:
     """Decode an MP4 to a persistent, content-addressed image directory."""
     video_path = Path(video_path).expanduser().resolve()
     if not video_path.is_file():
         raise FileNotFoundError(f"Video does not exist: {video_path}")
     if video_path.suffix.lower() not in _VIDEO_SUFFIXES:
         raise ValueError(f"Expected an MP4 video, got {video_path}")
+    if max_image_size is not None and (isinstance(max_image_size, bool) or max_image_size <= 0):
+        raise ValueError("max_image_size must be a positive integer or None")
 
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -194,10 +204,11 @@ def decode_video_frames(video_path: str | Path, workspace: str | Path) -> Path:
 
     digest = _file_digest(video_path)
     frames_root = Path(workspace).expanduser() / "video_frames"
-    frames_dir = frames_root / f"{video_path.stem}-v{_VIDEO_MANIFEST_SCHEMA_VERSION}-{digest[:16]}"
+    size_tag = "original" if max_image_size is None else str(max_image_size)
+    frames_dir = frames_root / f"{video_path.stem}-v{_VIDEO_MANIFEST_SCHEMA_VERSION}-m{size_tag}-{digest[:16]}"
     frames_root.mkdir(parents=True, exist_ok=True)
     if frames_dir.exists():
-        _validate_decoded_frames(frames_dir, digest)
+        _validate_decoded_frames(frames_dir, digest, max_image_size)
         return frames_dir
 
     staging = Path(tempfile.mkdtemp(prefix=f".{frames_dir.name}.", dir=frames_root))
@@ -212,12 +223,15 @@ def decode_video_frames(video_path: str | Path, workspace: str | Path) -> Path:
             str(video_path),
             "-map",
             "0:v:0",
-            "-vsync",
-            "0",
-            "-q:v",
-            "2",
-            str(staging / _FRAME_PATTERN),
         ]
+        if max_image_size is not None:
+            command.extend(
+                [
+                    "-vf",
+                    f"scale={max_image_size}:{max_image_size}:force_original_aspect_ratio=decrease",
+                ]
+            )
+        command.extend(["-vsync", "0", "-q:v", "2", str(staging / _FRAME_PATTERN)])
         subprocess.run(command, check=True)
         sequential_frames = _validated_frame_names(staging)
         frame_times = _probe_video_frame_timestamps(video_path)
@@ -239,6 +253,7 @@ def decode_video_frames(video_path: str | Path, workspace: str | Path) -> Path:
                 {
                     "schema_version": _VIDEO_MANIFEST_SCHEMA_VERSION,
                     "decode_profile": _VIDEO_DECODE_PROFILE,
+                    "max_image_size": max_image_size,
                     "source": str(video_path),
                     "sha256": digest,
                     "frame_pattern": _TIMESTAMP_FRAME_PATTERN,
@@ -265,7 +280,11 @@ def _file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _validate_decoded_frames(path: Path, expected_digest: str) -> None:
+def _validate_decoded_frames(
+    path: Path,
+    expected_digest: str,
+    expected_max_image_size: int | None,
+) -> None:
     manifest_path = path / _VIDEO_MANIFEST_NAME
     if not manifest_path.is_file():
         raise RuntimeError(f"Decoded video cache has no manifest: {path}")
@@ -276,6 +295,7 @@ def _validate_decoded_frames(path: Path, expected_digest: str) -> None:
     if (
         not _is_current_video_frame_manifest(manifest)
         or manifest["sha256"] != expected_digest
+        or manifest["max_image_size"] != expected_max_image_size
         or manifest["frames"] != _validated_frame_names(path)
     ):
         raise RuntimeError(f"Decoded video cache has invalid provenance: {path}")
@@ -327,6 +347,7 @@ def _is_current_video_frame_manifest(manifest: object) -> bool:
         "frame_pattern",
         "frames",
         "frame_timestamps_seconds",
+        "max_image_size",
         "sha256",
         "source",
     }:
@@ -334,12 +355,21 @@ def _is_current_video_frame_manifest(manifest: object) -> bool:
     schema_version = manifest["schema_version"]
     digest = manifest["sha256"]
     frames = manifest["frames"]
+    max_image_size = manifest["max_image_size"]
     return (
         isinstance(schema_version, int)
         and not isinstance(schema_version, bool)
         and schema_version == _VIDEO_MANIFEST_SCHEMA_VERSION
-        and manifest["decode_profile"] == _VIDEO_DECODE_PROFILE
+        and manifest["decode_profile"] in _COMPATIBLE_VIDEO_DECODE_PROFILES
         and manifest["frame_pattern"] == _TIMESTAMP_FRAME_PATTERN
+        and (
+            max_image_size is None
+            or (
+                isinstance(max_image_size, int)
+                and not isinstance(max_image_size, bool)
+                and max_image_size > 0
+            )
+        )
         and isinstance(manifest["source"], str)
         and bool(manifest["source"])
         and isinstance(digest, str)
@@ -362,15 +392,15 @@ def _probe_video_frame_timestamps(video_path: Path) -> list[float]:
         "-select_streams",
         "v:0",
         "-show_entries",
-        "frame=best_effort_timestamp_time",
+        "packet=pts_time",
         "-of",
         "json",
         str(video_path),
     ]
     result = subprocess.run(command, check=True, capture_output=True, text=True)
     try:
-        entries = json.loads(result.stdout)["frames"]
-        timestamps = [float(entry["best_effort_timestamp_time"]) for entry in entries]
+        entries = json.loads(result.stdout)["packets"]
+        timestamps = sorted(float(entry["pts_time"]) for entry in entries)
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise ValueError(f"FFprobe returned invalid frame timestamps for {video_path}") from error
     _validate_frame_timestamps(tuple(str(index) for index in range(len(timestamps))), timestamps, video_path)

@@ -50,6 +50,7 @@ def run_local_frontend(
     force_frontend: bool = False,
     cache_depth_maps: bool = False,
     mapper_inputs_path: str | Path | None = None,
+    force_all_keyframes: bool = False,
 ) -> FrontendTargetResult:
     """Process one concrete image directory or MP4 into a finalized boundary."""
     from vidmap.datasets.local import LocalImageParser
@@ -69,7 +70,7 @@ def run_local_frontend(
         dataset="local",
         scene="local",
         mode="all",
-        testset_id="input",
+        testset_id="input-all-keyframes" if force_all_keyframes else "input",
         reference_image_ids=reference_image_ids,
     )
     temporary_dir = workspace / "tmp_cache_dir"
@@ -134,6 +135,7 @@ def run_local_frontend(
         frontend_tag=identity.tag,
         namespace_cache_by_config=False,
         mapper_inputs_dir=mapper_inputs_dir,
+        force_all_keyframes=force_all_keyframes,
     )
     mapper_inputs = frontend.run(frontend_identity=identity.as_dict())
     mapper_inputs.validate(use_geocalib=conf.pipeline.use_geocalib)

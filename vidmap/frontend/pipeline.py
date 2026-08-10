@@ -106,6 +106,7 @@ class Frontend:
         frontend_tag: str,
         namespace_cache_by_config: bool = True,
         mapper_inputs_dir: Path | None = None,
+        force_all_keyframes: bool = False,
     ):
         from vidmap.configuration.config import FrontendConfig
 
@@ -133,6 +134,7 @@ class Frontend:
         self.repro_dir = Path(pre_geom_repro_dir).expanduser() if pre_geom_repro_dir is not None else None
         self.force_recompute = bool(force_recompute)
         self.cache_full_depth_maps = bool(cache_full_depth_maps)
+        self.force_all_keyframes = bool(force_all_keyframes)
         self.replay = ReplayCache(replay_cache, self.outputs_dir)
 
     def run(self, *, frontend_identity: Mapping[str, object]) -> MapperInputs:
@@ -221,5 +223,6 @@ class Frontend:
             cache_full_depth_maps=self.cache_full_depth_maps,
             deterministic=self.deterministic,
             repro_dir=self.repro_dir,
+            force_all_keyframes=self.force_all_keyframes,
         )
         return tracking_pipeline.run()

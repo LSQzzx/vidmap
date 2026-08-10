@@ -67,18 +67,23 @@ def _add_cameras(
         if not isinstance(camera_data, Mapping) or "params" not in camera_data or "images" not in camera_data:
             raise ValueError(f"Camera {source_id!r} must define params and images")
 
+        model_name = camera_data.get("model", "PINHOLE")
+        if not isinstance(model_name, str) or not model_name:
+            raise ValueError(f"Camera {camera_id} model must be a non-empty string")
+        model = getattr(pycolmap.CameraModelId, model_name, None)
+        if model is None:
+            raise ValueError(f"Camera {camera_id} has unknown COLMAP model {model_name!r}")
+
         raw_params = camera_data["params"]
         if (
             isinstance(raw_params, (str, bytes))
             or not isinstance(raw_params, Sequence)
             or any(isinstance(item, bool) or not isinstance(item, Real) for item in raw_params)
         ):
-            raise ValueError(f"Camera {camera_id} PINHOLE params must contain four finite numbers")
+            raise ValueError(f"Camera {camera_id} params must contain finite numbers")
         params = tuple(float(item) for item in raw_params)
-        if len(params) != 4 or not np.isfinite(params).all() or params[0] <= 0 or params[1] <= 0:
-            raise ValueError(
-                f"Camera {camera_id} PINHOLE params must be [fx, fy, cx, cy] with positive finite focal lengths"
-            )
+        if not params or not np.isfinite(params).all():
+            raise ValueError(f"Camera {camera_id} params must contain finite numbers")
 
         selected = camera_data["images"]
         if selected == "all":
@@ -111,8 +116,17 @@ def _add_cameras(
         width, height = dimensions[0]
         if width <= 0 or height <= 0:
             raise ValueError(f"Camera {camera_id} images must have positive dimensions")
-        camera = pycolmap.Camera.create_from_model_name(camera_id, "PINHOLE", params[0], width, height)
-        camera.params = params
+        camera = pycolmap.Camera(
+            camera_id=camera_id,
+            model=model,
+            width=width,
+            height=height,
+            params=params,
+        )
+        if not camera.verify_params():
+            raise ValueError(
+                f"Camera {camera_id} params do not match {model_name}: {params!r}"
+            )
         camera.has_prior_focal_length = True
         rec.add_camera_with_trivial_rig(camera)
         source_keys[camera_id] = source_id

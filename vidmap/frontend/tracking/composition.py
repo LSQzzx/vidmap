@@ -33,6 +33,7 @@ class TrackingPipeline:
         deterministic,
         repro_dir,
         cache_full_depth_maps=False,
+        force_all_keyframes=False,
     ):
         self.options = options
         self.use_geocalib = use_geocalib
@@ -44,6 +45,7 @@ class TrackingPipeline:
         self.cache_full_depth_maps = bool(cache_full_depth_maps)
         self.deterministic = deterministic
         self.repro_dir = repro_dir
+        self.force_all_keyframes = bool(force_all_keyframes)
 
     def run(self):
         """Run model stages, then depth and optional camera calibration."""
@@ -83,6 +85,7 @@ class TrackingPipeline:
                 lowres_options=options.keyframes.matching,
                 keyframe_options=options.keyframes.selection,
                 salient_options=options.keyframes.features,
+                force_all_keyframes=self.force_all_keyframes,
             )
             keyframes = keyframe_processor.process()
 

@@ -71,6 +71,7 @@ class KeyframeProcessor:
         lowres_options: LowresMatchOptions,
         keyframe_options: DetectKeyframesOptions,
         salient_options: SalientFeatureOptions,
+        force_all_keyframes: bool = False,
     ):
         self.scene_parser = scene_parser
         self.frames = frames
@@ -82,6 +83,7 @@ class KeyframeProcessor:
         self.lowres_options = lowres_options
         self.keyframe_options = keyframe_options
         self.salient_options = salient_options
+        self.force_all_keyframes = bool(force_all_keyframes)
 
     def process(self) -> KeyframePlan:
         """Select keyframes and return their certified ordered plans."""
@@ -97,6 +99,7 @@ class KeyframeProcessor:
             lowres_options=self.lowres_options,
             keyframe_options=self.keyframe_options,
             salient_options=self.salient_options,
+            force_all_keyframes=self.force_all_keyframes,
         )
         keyframe_dependency_metadata = keyframes_metadata
         if cache_is_valid(self.paths.keyframes_path, keyframes_metadata):
@@ -153,6 +156,41 @@ class KeyframeProcessor:
         )
         if cached_keyframes is not None:
             return cached_keyframes
+
+        if self.force_all_keyframes:
+            keyframe_ids = list(range(len(sequence)))
+            keyframe_cache.prepare_salient_feature_cache(
+                self.paths.salient_features_path,
+                salient_metadata,
+                overwrite=self.force_recompute,
+            )
+            aliked_model = keyframe_selector.create_aliked_model(self.salient_options)
+            try:
+                for image_name in sequence:
+                    keyframe_selector.compute_aliked_features_for_frame(
+                        scene_parser,
+                        self.paths.salient_features_path,
+                        image_name,
+                        aliked_model,
+                        self.salient_options,
+                    )
+            finally:
+                del aliked_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            keyframe_cache.commit_keyframes(
+                sequence=self.frames.names,
+                timestamps=self.frames.timestamps,
+                keyframe_ids=keyframe_ids,
+                gt_frame_indices=set(),
+                keyframes_path=self.paths.keyframes_path,
+                salient_features_path=self.paths.salient_features_path,
+                keyframe_options=keyframe_options,
+                salient_options=self.salient_options,
+                keyframes_metadata=keyframes_metadata,
+                salient_metadata=salient_metadata,
+            )
+            return keyframe_ids
 
         bootstrap_intrinsics = None
         if keyframe_options.intrinsics_source == "geocalib":

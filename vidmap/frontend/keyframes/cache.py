@@ -48,6 +48,7 @@ def keyframe_cache_metadata(
     lowres_options,
     keyframe_options,
     salient_options,
+    force_all_keyframes=False,
 ):
     """Build the keyframe cache identity from explicit stage dependencies."""
     intrinsics_source = keyframe_options.intrinsics_source
@@ -58,6 +59,7 @@ def keyframe_cache_metadata(
         "keyframes": keyframe_config,
         "salient_features": semantic_config(salient_options),
         "salient_feature_model": aliked_cache_identity(),
+        "selection_mode": "all_input_images" if force_all_keyframes else "adaptive",
     }
     ordered_inputs = {
         "sequence": sequence,
